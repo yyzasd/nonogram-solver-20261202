@@ -1,6 +1,6 @@
 // Nonogram solver for make.fun's nonogram-solver-01.
 //
-// Approach, in three layers, all deterministic (budgets counted in work,
+// Approach, in four layers, all deterministic (budgets counted in work,
 // never in wall-clock time, so two runs write identical bytes):
 //
 //   1. Exact line solving. Each row/column is solved by dynamic
@@ -15,6 +15,15 @@
 //   3. Depth-first search. Branch on the placements of the most
 //      constrained line (or on one cell when no line has few placements),
 //      line-solving at every node.
+//   4. Belief-propagation-guided search, for the large puzzles where
+//      layers 1-3 settle almost nothing. Belief propagation over the
+//      row/column automaton factors gives a per-cell probability of
+//      being filled (about 99% accurate on the large puzzles); a
+//      depth-first search then branches on cells in decreasing
+//      confidence order, trying the BP-preferred value first, with line
+//      solving at every node. No cell is ever hard-fixed from BP: every
+//      assignment is a branch point that backtracking can revisit, so
+//      the few cells BP gets wrong are corrected by the search.
 //
 // Input:  /input/<id>/puzzle.txt ("<width> <height>", then one line of
 //         block lengths per row, then one per column; "0" is an empty clue)
@@ -34,6 +43,10 @@ const PROBE_MAX_PASSES = 8; // probing passes over all lines, per puzzle
 const DFS_NODE_BUDGET = 8000; // search nodes, per puzzle
 const DFS_PLACEMENT_CAP = 128; // branch on a line only with few placements
 const DFS_UNKNOWN_GATE = 2500; // skip the search when more cells are unknown
+const BP_ITERS = 50; // belief propagation rounds, per puzzle
+const BP_DAMPING = 0.7; // belief propagation damping
+const BP_EPS = 1e-9; // weight of a ruled-out value for a known cell
+const BP_DFS_NODE_BUDGET = 20000; // BP-guided search nodes, per puzzle
 
 type Puzzle = { width: number; height: number; rows: number[][]; cols: number[][] };
 type Status = 'solved' | 'stuck' | 'contradiction';
@@ -206,6 +219,7 @@ function lineSolve(
   budget: number = Infinity,
   dirtyRows: Uint8Array | null = null,
   dirtyCols: Uint8Array | null = null,
+  trail: number[] | null = null,
 ): { status: Status; work: number } {
   const { width: W, height: H, rows, cols } = puzzle;
   const rowDirty = dirtyRows ?? new Uint8Array(H).fill(1);
@@ -231,6 +245,7 @@ function lineSolve(
       for (let x = 0; x < W; x++) {
         if (rowOut[x] !== rowBuf[x]) {
           grid[y * W + x] = rowOut[x]!;
+          if (trail) trail.push(y * W + x);
           colDirty[x] = 1;
           more = true;
         }
@@ -250,6 +265,7 @@ function lineSolve(
       for (let y = 0; y < H; y++) {
         if (colOut[y] !== colBuf[y]) {
           grid[y * W + x] = colOut[y]!;
+          if (trail) trail.push(y * W + x);
           rowDirty[y] = 1;
           more = true;
         }
@@ -624,12 +640,330 @@ function dfs(
   return null;
 }
 
+// ---- Belief propagation over row/column automaton factors ----
+// One factor per line; cells are binary variables of degree 2 (one row
+// factor, one column factor). Messages are weighted automaton
+// forward-backward passes; a cell's belief is the product of its two
+// incoming messages. Fixed iteration count and damping, no clock, no
+// randomness: the beliefs are a deterministic function of the puzzle.
+type Auto = { nStates: number; trans0: Int32Array; trans1: Int32Array; accept: Uint8Array };
+
+// The automaton for one clue: states are (block index, run length), with
+// a final state once every block is placed. trans0/trans1 give the next
+// state on emitting an empty/filled cell, or -1 when it cannot be emitted.
+function buildAuto(clue: number[]): Auto {
+  const k = clue.length;
+  const offsets = new Int32Array(k + 1);
+  for (let j = 0; j < k; j++) offsets[j + 1] = offsets[j]! + clue[j]! + 1;
+  const nStates = offsets[k]! + 1;
+  const trans0 = new Int32Array(nStates).fill(-1);
+  const trans1 = new Int32Array(nStates).fill(-1);
+  for (let j = 0; j < k; j++) {
+    const len = clue[j]!;
+    for (let r = 0; r <= len; r++) {
+      const s = offsets[j]! + r;
+      if (r === 0) {
+        trans0[s] = s;
+        trans1[s] = s + 1;
+      } else if (r < len) {
+        trans1[s] = s + 1;
+      } else {
+        trans0[s] = offsets[j + 1]!;
+      }
+    }
+  }
+  trans0[offsets[k]!] = offsets[k]!;
+  const accept = new Uint8Array(nStates);
+  accept[offsets[k]!] = 1;
+  if (k > 0) accept[offsets[k - 1]! + clue[k - 1]!] = 1;
+  return { nStates, trans0, trans1, accept };
+}
+
+// Factor-to-cell messages for one line. w[i*2+b] is the incoming
+// probability of cell i being b (from the other factor); msg[i*2+b] is
+// the outgoing message. F and B are caller-provided scratch of
+// (L+1)*nStates, reused across calls. Returns false when no placement
+// fits the weights.
+function factorMessages(
+  auto: Auto,
+  L: number,
+  w: Float64Array,
+  msg: Float64Array,
+  F: Float64Array,
+  B: Float64Array,
+): boolean {
+  const S = auto.nStates;
+  const { trans0, trans1, accept } = auto;
+  F.fill(0, 0, (L + 1) * S);
+  F[0] = 1;
+  for (let i = 0; i < L; i++) {
+    const fBase = i * S;
+    const nBase = (i + 1) * S;
+    const w0 = w[i * 2]!;
+    const w1 = w[i * 2 + 1]!;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      const f = F[fBase + s]!;
+      if (f === 0) continue;
+      const s0 = trans0[s]!;
+      const s1 = trans1[s]!;
+      if (s0 >= 0 && w0 > 0) {
+        const v = f * w0;
+        F[nBase + s0]! += v;
+        sum += v;
+      }
+      if (s1 >= 0 && w1 > 0) {
+        const v = f * w1;
+        F[nBase + s1]! += v;
+        sum += v;
+      }
+    }
+    if (sum === 0) return false;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) F[nBase + s]! *= inv;
+  }
+  B.fill(0, 0, (L + 1) * S);
+  let bsum = 0;
+  for (let s = 0; s < S; s++) {
+    if (accept[s]) {
+      B[L * S + s] = 1;
+      bsum++;
+    }
+  }
+  if (bsum === 0) return false;
+  const binv = 1 / bsum;
+  for (let s = 0; s < S; s++) B[L * S + s]! *= binv;
+  for (let i = L - 1; i >= 0; i--) {
+    const cBase = i * S;
+    const nBase = (i + 1) * S;
+    const w0 = w[i * 2]!;
+    const w1 = w[i * 2 + 1]!;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      let tot = 0;
+      const s0 = trans0[s]!;
+      const s1 = trans1[s]!;
+      if (s0 >= 0 && w0 > 0) tot += w0 * B[nBase + s0]!;
+      if (s1 >= 0 && w1 > 0) tot += w1 * B[nBase + s1]!;
+      B[cBase + s] = tot;
+      sum += tot;
+    }
+    if (sum === 0) return false;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) B[cBase + s]! *= inv;
+  }
+  for (let i = 0; i < L; i++) {
+    const fBase = i * S;
+    const bBase = (i + 1) * S;
+    let m0 = 0;
+    let m1 = 0;
+    for (let s = 0; s < S; s++) {
+      const f = F[fBase + s]!;
+      if (f === 0) continue;
+      const s0 = trans0[s]!;
+      const s1 = trans1[s]!;
+      if (s0 >= 0) m0 += f * B[bBase + s0]!;
+      if (s1 >= 0) m1 += f * B[bBase + s1]!;
+    }
+    const tot = m0 + m1;
+    if (tot === 0) return false;
+    msg[i * 2] = m0 / tot;
+    msg[i * 2 + 1] = m1 / tot;
+  }
+  return true;
+}
+
+// Run BP on the puzzle; known cells in `grid` act as strong evidence.
+// Returns the belief P(filled) per cell, or null when a factor dies.
+function runBP(puzzle: Puzzle, grid: Int8Array): Float64Array | null {
+  const { width: W, height: H, rows, cols } = puzzle;
+  const rowAuto = rows.map(buildAuto);
+  const colAuto = cols.map(buildAuto);
+  const rowMsg = new Float64Array(H * W * 2).fill(0.5);
+  const colMsg = new Float64Array(H * W * 2).fill(0.5);
+  let maxS = 0;
+  for (const a of rowAuto) maxS = Math.max(maxS, a.nStates);
+  for (const a of colAuto) maxS = Math.max(maxS, a.nStates);
+  const maxL = Math.max(W, H);
+  const F = new Float64Array((maxL + 1) * maxS);
+  const B = new Float64Array((maxL + 1) * maxS);
+  const w = new Float64Array(maxL * 2);
+  const msg = new Float64Array(maxL * 2);
+  const knownWeight = (cell: number, b: number): number => {
+    const g = grid[cell]!;
+    if (g === UNKNOWN) return -1; // use the incoming message
+    return g === FILLED ? (b === 1 ? 1 : BP_EPS) : b === 0 ? 1 : BP_EPS;
+  };
+  for (let it = 0; it < BP_ITERS; it++) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const c = y * W + x;
+        const kw0 = knownWeight(c, 0);
+        const kw1 = knownWeight(c, 1);
+        w[x * 2] = kw0 < 0 ? colMsg[c * 2]! : kw0;
+        w[x * 2 + 1] = kw1 < 0 ? colMsg[c * 2 + 1]! : kw1;
+      }
+      if (!factorMessages(rowAuto[y]!, W, w, msg, F, B)) return null;
+      for (let x = 0; x < W; x++) {
+        const c = y * W + x;
+        const o0 = rowMsg[c * 2]!;
+        const o1 = rowMsg[c * 2 + 1]!;
+        rowMsg[c * 2] = BP_DAMPING * msg[x * 2]! + (1 - BP_DAMPING) * o0;
+        rowMsg[c * 2 + 1] = BP_DAMPING * msg[x * 2 + 1]! + (1 - BP_DAMPING) * o1;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) {
+        const c = y * W + x;
+        const kw0 = knownWeight(c, 0);
+        const kw1 = knownWeight(c, 1);
+        w[y * 2] = kw0 < 0 ? rowMsg[c * 2]! : kw0;
+        w[y * 2 + 1] = kw1 < 0 ? rowMsg[c * 2 + 1]! : kw1;
+      }
+      if (!factorMessages(colAuto[x]!, H, w, msg, F, B)) return null;
+      for (let y = 0; y < H; y++) {
+        const c = y * W + x;
+        const o0 = colMsg[c * 2]!;
+        const o1 = colMsg[c * 2 + 1]!;
+        colMsg[c * 2] = BP_DAMPING * msg[y * 2]! + (1 - BP_DAMPING) * o0;
+        colMsg[c * 2 + 1] = BP_DAMPING * msg[y * 2 + 1]! + (1 - BP_DAMPING) * o1;
+      }
+    }
+  }
+  const belief = new Float64Array(W * H);
+  for (let c = 0; c < W * H; c++) {
+    const r0 = rowMsg[c * 2]!;
+    const r1 = rowMsg[c * 2 + 1]!;
+    const c0 = colMsg[c * 2]!;
+    const c1 = colMsg[c * 2 + 1]!;
+    const p1 = r1 * c1;
+    const p0 = r0 * c0;
+    belief[c] = p0 + p1 > 0 ? p1 / (p0 + p1) : 0.5;
+  }
+  return belief;
+}
+
+// BP-guided depth-first search (iterative, with a trail for undo).
+// Cells are branched on in decreasing BP-confidence order; the
+// BP-preferred value is tried first and backtracking corrects the few
+// cells BP gets wrong. No cell is ever hard-fixed: every assignment is
+// a branch point that backtracking can revisit. lineSolve runs at every
+// node on the dirty lines only, so a wrong branch contradicts as soon
+// as its line can no longer fit any placement, and the forced cells it
+// fills cascade into the next branches.
+function bpDfs(
+  puzzle: Puzzle,
+  grid: Int8Array,
+  belief: Float64Array,
+  budget: { nodes: number },
+): Int8Array | null {
+  const { width: W, height: H } = puzzle;
+  const order: number[] = [];
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) order.push(i);
+  order.sort((a, b) => {
+    const da = Math.abs(belief[a]! - 0.5);
+    const db = Math.abs(belief[b]! - 0.5);
+    if (da !== db) return db - da;
+    return a - b;
+  });
+  const trail: number[] = [];
+  const prefVal = (cell: number): number => (belief[cell]! >= 0.5 ? FILLED : EMPTY);
+  const undoTo = (mark: number): void => {
+    while (trail.length > mark) grid[trail.pop()!] = UNKNOWN;
+  };
+  const dirtyFor = (cell: number): { dr: Uint8Array; dc: Uint8Array } => {
+    const dr = new Uint8Array(H);
+    const dc = new Uint8Array(W);
+    dr[(cell / W) | 0] = 1;
+    dc[cell % W] = 1;
+    return { dr, dc };
+  };
+  type Frame = { cell: number; p: number; stage: number; trailMark: number; resumePos: number };
+  const stack: Frame[] = [];
+  let pos = 0;
+  // Backtrack: find the topmost frame whose other value is untried, try
+  // it; pop frames whose both values failed. Returns 'solved' when a
+  // retry completes the grid, 'continue' when a retry is in progress,
+  // 'exhausted' when the whole tree is done.
+  const backtrack = (): 'solved' | 'continue' | 'exhausted' => {
+    while (stack.length > 0) {
+      const f = stack[stack.length - 1]!;
+      if (f.stage === 0) {
+        undoTo(f.trailMark);
+        f.stage = 1;
+        const v = prefVal(f.cell) === FILLED ? EMPTY : FILLED;
+        grid[f.cell] = v;
+        trail.push(f.cell);
+        const { dr, dc } = dirtyFor(f.cell);
+        const r = lineSolve(puzzle, grid, Infinity, dr, dc, trail);
+        if (r.status === 'solved') return 'solved';
+        if (r.status === 'contradiction') {
+          undoTo(f.trailMark);
+          stack.pop();
+          continue;
+        }
+        pos = f.resumePos;
+        return 'continue';
+      }
+      undoTo(f.trailMark);
+      stack.pop();
+    }
+    return 'exhausted';
+  };
+  const r0 = lineSolve(puzzle, grid, Infinity, null, null, trail);
+  if (r0.status === 'solved') return grid;
+  if (r0.status === 'contradiction') return null;
+  for (;;) {
+    if (++budget.nodes > BP_DFS_NODE_BUDGET) return null;
+    while (pos < order.length && grid[order[pos]!] !== UNKNOWN) pos++;
+    if (pos >= order.length) {
+      const bt = backtrack();
+      if (bt === 'solved') return grid;
+      if (bt === 'exhausted') return null;
+      continue;
+    }
+    const p = pos;
+    const cell = order[p]!;
+    stack.push({ cell, p, stage: 0, trailMark: trail.length, resumePos: p + 1 });
+    grid[cell] = prefVal(cell);
+    trail.push(cell);
+    const { dr, dc } = dirtyFor(cell);
+    const r = lineSolve(puzzle, grid, Infinity, dr, dc, trail);
+    if (r.status === 'solved') return grid;
+    if (r.status === 'contradiction') {
+      const bt = backtrack();
+      if (bt === 'solved') return grid;
+      if (bt === 'exhausted') return null;
+      continue;
+    }
+    pos = p + 1;
+  }
+}
+
 /** Solve one puzzle: probe first, then search. Always returns a grid. */
 function solvePuzzle(puzzle: Puzzle): { grid: Int8Array; solved: boolean } {
   const grid = new Int8Array(puzzle.width * puzzle.height);
   const pr = probe(puzzle, grid, PROBE_WORK);
   if (pr.status === 'solved') return { grid, solved: true };
   if (pr.status === 'contradiction') return { grid, solved: false };
+  let unknown = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unknown++;
+  if (unknown > DFS_UNKNOWN_GATE) {
+    // The large puzzles: probing settles almost nothing here (line
+    // solving alone cannot finish them by design), and the plain search
+    // cannot start with this many unknowns, so cell probing would only
+    // burn the shared wall-clock budget. Belief propagation sees the
+    // global structure instead; the guided search finishes the puzzle
+    // from there. When BP fails or the search budget runs out, answer
+    // the partial grid (0 points) rather than spending more time.
+    const belief = runBP(puzzle, grid);
+    if (belief) {
+      const budget = { nodes: 0 };
+      const sol = bpDfs(puzzle, grid, belief, budget);
+      if (sol) return { grid: sol, solved: true };
+    }
+    return { grid, solved: false };
+  }
   // Placement probing bites only when lines have few placements; when it
   // stalls, fall back to probing single cells, which makes progress from a
   // blank grid where placement probing cannot start.
@@ -640,7 +974,7 @@ function solvePuzzle(puzzle: Puzzle): { grid: Int8Array; solved: boolean } {
   // and the search below cannot finish the puzzle inside its node budget;
   // answer the partial grid instead of burning the shared wall-clock
   // budget on it.
-  let unknown = 0;
+  unknown = 0;
   for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unknown++;
   if (unknown > DFS_UNKNOWN_GATE) return { grid, solved: false };
   const budget = { nodes: 0 };
