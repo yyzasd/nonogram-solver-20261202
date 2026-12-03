@@ -180,6 +180,25 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
   return true;
 }
 
+/** Whether a fully known line's blocks equal its clue. */
+function clueMatches(line: Int8Array, clue: number[]): boolean {
+  let bi = 0;
+  let run = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === FILLED) run++;
+    else if (run > 0) {
+      if (bi >= clue.length || clue[bi] !== run) return false;
+      bi++;
+      run = 0;
+    }
+  }
+  if (run > 0) {
+    if (bi >= clue.length || clue[bi] !== run) return false;
+    bi++;
+  }
+  return bi === clue.length;
+}
+
 /** The block lengths of a line of cells (FILLED or not). */
 function lineClue(cells: ArrayLike<number>): number[] {
   const out: number[] = [];
@@ -239,7 +258,16 @@ function lineSolve(
         rowBuf[x] = grid[y * W + x]!;
         if (rowBuf[x] === UNKNOWN) unknown++;
       }
-      if (unknown === 0) continue;
+      if (unknown === 0) {
+        // A fully known line is never re-solved by the DP, so check it
+        // directly: a contradiction here must be reported now, not only
+        // when the whole grid is filled, or a search only learns about
+        // it after wasting every decision that filled the rest of the
+        // grid. This is what lets the BP-guided search finish the
+        // largest puzzles instead of refilling a wrong grid over and over.
+        if (!clueMatches(rowBuf, rows[y]!)) return { status: 'contradiction', work };
+        continue;
+      }
       if (++work > budget) return { status: 'stuck', work };
       if (!solveLine(rowBuf, rows[y]!, rowOut)) return { status: 'contradiction', work };
       for (let x = 0; x < W; x++) {
@@ -259,7 +287,10 @@ function lineSolve(
         colBuf[y] = grid[y * W + x]!;
         if (colBuf[y] === UNKNOWN) unknown++;
       }
-      if (unknown === 0) continue;
+      if (unknown === 0) {
+        if (!clueMatches(colBuf, cols[x]!)) return { status: 'contradiction', work };
+        continue;
+      }
       if (++work > budget) return { status: 'stuck', work };
       if (!solveLine(colBuf, cols[x]!, colOut)) return { status: 'contradiction', work };
       for (let y = 0; y < H; y++) {
